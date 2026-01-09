@@ -1,88 +1,98 @@
-import os
-from dotenv import load_dotenv
-
-# Azure Text Analytics
-from azure.ai.textanalytics import TextAnalyticsClient
-from azure.core.credentials import AzureKeyCredential
-
-# Azure Computer Vision
-from azure.cognitiveservices.vision.computervision import ComputerVisionClient
-from msrest.authentication import CognitiveServicesCredentials
-from io import BytesIO
+# logic/ai_explainer.py
+import streamlit as st
+import openai
+import base64
 import requests
+from io import BytesIO
+from PIL import Image
+import json
 
-# Load .env
-load_dotenv()
+# -----------------------------
+# Load OpenAI API key from Streamlit secrets
+# -----------------------------
+api_key = st.secrets["OPENAI_API_KEY"]
+openai.api_key = api_key
 
-# --- Text Analytics ---
-text_key = os.getenv("AZURE_TEXT_KEY")
-text_endpoint = os.getenv("AZURE_TEXT_ENDPOINT")
-
-if not text_key or not text_endpoint:
-    raise ValueError("Azure Text Analytics key or endpoint missing in .env!")
-
-text_client = TextAnalyticsClient(
-    endpoint=text_endpoint,
-    credential=AzureKeyCredential(text_key)
-)
-
+# -----------------------------
+# GPT-based Price Change Explanation
+# -----------------------------
 def explain_price_change(message: str) -> dict:
     """
-    Analyze a text description of price change and return sentiment + explanation
+    Analyze a text description of price change using OpenAI GPT and return:
+    - sentiment (Positive, Neutral, Negative)
+    - confidence score (0-1)
+    - explanation
     """
-    documents = [message]
-    response = text_client.analyze_sentiment(
-        documents=documents,
-        show_opinion_mining=True
-    )
-    doc = response[0]
-    sentiment = doc.sentiment
-    confidence = doc.confidence_scores
 
-    explanation = (
-        f"The system detected a {sentiment} price-related sentiment. "
-        f"Confidence — Positive: {confidence.positive:.2f}, "
-        f"Neutral: {confidence.neutral:.2f}, "
-        f"Negative: {confidence.negative:.2f}. "
-        "This helps understand potential hidden inflation or price changes."
+    prompt = (
+        f"Analyze the following price change description and provide:\n"
+        f"1. Overall sentiment (Positive, Neutral, Negative)\n"
+        f"2. Confidence score (0-1)\n"
+        f"3. Explanation of why this price change may have occurred\n\n"
+        f"Text: {message}\n\n"
+        f"Respond ONLY in JSON format like:\n"
+        f"{{'sentiment': '', 'confidence': 0.0, 'explanation': ''}}"
     )
 
-    return {"sentiment": sentiment, "confidence": confidence, "explanation": explanation}
+    try:
+        response = openai.ChatCompletion.create(
+            model="gpt-4",
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0
+        )
 
-# --- Computer Vision OCR ---
-cv_key = os.getenv("AZURE_COMPUTER_VISION_KEY")
-cv_endpoint = os.getenv("AZURE_COMPUTER_VISION_ENDPOINT")
+        gpt_text = response.choices[0].message.content
 
-if not cv_key or not cv_endpoint:
-    raise ValueError("Azure Computer Vision key or endpoint missing in .env!")
+        # Convert GPT JSON string to Python dict
+        result = json.loads(gpt_text)
+        return result
 
-cv_client = ComputerVisionClient(
-    endpoint=cv_endpoint,
-    credentials=CognitiveServicesCredentials(cv_key)
-)
+    except Exception as e:
+        return {
+            "sentiment": "error",
+            "confidence": 0.0,
+            "explanation": f"[Error: {e}]"
+        }
 
+# -----------------------------
+# GPT-based OCR from Image
+# -----------------------------
 def extract_text_from_image(image_url: str) -> str:
     """
-    Download image from URL and extract text using Azure Computer Vision OCR
+    Extract text from an image using OpenAI GPT Vision (if enabled) or return error
     """
     try:
-        text_results = cv_client.read(image_url, raw=True)
-        # Get operation location (async)
-        operation_location = text_results.headers["Operation-Location"]
-        operation_id = operation_location.split("/")[-1]
+        # Download image
+        response = requests.get(image_url)
+        image_bytes = BytesIO(response.content)
 
-        import time
-        while True:
-            result = cv_client.get_read_result(operation_id)
-            if result.status not in ['notStarted', 'running']:
-                break
-            time.sleep(1)
+        # Convert image to base64
+        image_b64 = base64.b64encode(image_bytes.read()).decode("utf-8")
 
-        extracted_text = ""
-        if result.status == 'succeeded':
-            for page in result.analyze_result.read_results:
-                for line in page.lines:
-                    extracted_text += line.text + " "
-        return extracted_text.strip()
+        # GPT Prompt
+        prompt = "Extract all text from this image and return it as plain text."
+        response = openai.ChatCompletion.create(
+            model="gpt-4o-mini",  # GPT model with vision support
+            messages=[
+                {"role": "user", "content": prompt},
+                {"role": "user", "content": f"data:image/png;base64,{image_b64}"}
+            ]
+        )
+
+        extracted_text = response.choices[0].message.content
+        return extracted_text
+
     except Exception as e:
         return f"[Error extracting text: {e}]"
+
+# -----------------------------
+# Example usage (can remove in production)
+# -----------------------------
+if __name__ == "__main__":
+    test_text = "The price of milk increased by 10% this month."
+    result = explain_price_change(test_text)
+    print("GPT Analysis:", result)
+
+    test_image = "https://example.com/sample-image.png"
+    text_from_image = extract_text_from_image(test_image)
+    print("Extracted Text:", text_from_image)
